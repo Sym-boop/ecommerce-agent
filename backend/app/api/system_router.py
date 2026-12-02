@@ -342,3 +342,14 @@ async def provenance_api():
 
     return {"code": 0, "msg": "ok", "data": provenance.summary()}
 
+@router.get("/backend")
+async def backend_api():
+    """当前存储后端信息（json / sqlite / mysql），并给出可观测的文档数。
+
+    切存储后第一件事就是确认「服务真的在用新后端」。这个接口把后端类型、
+    连接目标、文档数直接暴露出来，比看日志快。
+    """
+    from app.common import store_backend
+
+    return {"code": 0, "msg": "ok", "data": store_backend.backend_info()}
+
