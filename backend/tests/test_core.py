@@ -3076,3 +3076,95 @@ class TestMetricsIdempotencyOnReimport(unittest.TestCase):
         self.assertEqual(second["clicks"], first["clicks"])
         self.assertEqual(second["conversions"], first["conversions"])
 
+class TestObservability(unittest.TestCase):
+    """可观测性：指标导出格式、窗口统计、trace_id。
+
+    重点不是"能输出字符串"，而是：
+        1. 输出能被 Prometheus 解析（格式、类型行、label 转义）
+        2. 窗口统计能**恢复**（累计值永远降不下来，这是告警失效的常见原因）
+        3. 未匹配路由不能把原始路径当 label（否则 404 扫描会打爆时间序列）
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(_ROOT))
+        from app.common import metrics_exporter, tracing
+
+        cls.mx = metrics_exporter
+        cls.tr = tracing
+
+    def setUp(self):
+        self.mx.reset()
+        self.mx.reset_recent()
+
+    def test_prometheus_format_is_parseable(self):
+        self.mx.observe_request("GET", "/api/v1/ads/{ad_id}", 200, 12.5)
+        self.mx.observe_request("POST", "/api/v1/adgen/copy", 500, 830.0)
+        text = self.mx.render_prometheus()
+
+        # 每个非注释行都必须是 `name value` 或 `name{labels} value`
+        # 手动校验而不是正则：label 里带引号、路径带花括号，正则转义很容易写错
+        import math
+
+        for line in text.splitlines():
+            if not line or line.startswith("#"):
+                continue
+            head, _sep, val = line.rpartition(" ")
+            self.assertTrue(head, f"缺指标名：{line}")
+            name = head.split("{", 1)[0]
+            self.assertRegex(name, r"^[a-zA-Z_:][a-zA-Z0-9_:]*$", f"非法指标名：{line}")
+            self.assertTrue(math.isfinite(float(val)), f"非法指标值：{line}")
+
+        self.assertIn("# TYPE http_requests_total counter", text)
+        self.assertIn('http_request_duration_ms{path="/api/v1/adgen/copy",quantile="0.99"}', text)
+
+    def test_window_rates_resolve(self):
+        """窗口内全是错误 → 错误率高；清空后 → 归零（可恢复）。"""
+        for _ in range(10):
+            self.mx.observe_request("GET", "/x", 500, 5.0)
+        r1 = self.mx.rates(60)
+        self.assertEqual(r1["requests"], 10)
+        self.assertEqual(r1["error_ratio"], 1.0)
+
+        self.mx.reset_recent()
+        r2 = self.mx.rates(60)
+        self.assertEqual(r2["requests"], 0)
+        self.assertEqual(r2["error_ratio"], 0.0, "窗口清空后错误率必须归零，否则告警永远不恢复")
+
+    def test_rates_window_excludes_old_samples(self):
+        """比窗口更早的样本不能计入。
+
+        直接往环形缓冲注入一条 120 秒前的样本，而不是把窗口设成 0.001 秒 ——
+        `rates()` 会把窗口下限夹到 1 秒（防止除零），所以用极小窗口测不出来。
+        """
+        import time as _t
+
+        self.mx.observe_request("GET", "/y", 200, 1.0)
+        self.mx._RECENT.append((_t.time() - 120.0, 500))   # 两分钟前的错误样本
+        self.assertEqual(self.mx.rates(60)["requests"], 1, "旧样本不应计入 60s 窗口")
+        self.assertEqual(self.mx.rates(60)["errors"], 0, "旧样本的 500 不应计入")
+        self.assertEqual(self.mx.rates(3600)["errors"], 1, "放到 1 小时窗口里应能计入")
+
+    def test_trace_id_new_and_reuse(self):
+        self.tr.clear()
+        tid = self.tr.set_trace_id()
+        self.assertEqual(len(tid), 12)
+        self.assertEqual(self.tr.current_trace_id(), tid)
+        # 传入已有 id 时沿用（端到端串联）
+        again = self.tr.set_trace_id("abc123def456")
+        self.assertEqual(again, "abc123def456")
+        self.assertEqual(self.tr.current_trace_id(), "abc123def456")
+        self.tr.clear()
+
+    def test_alert_thresholds_match_rules_file(self):
+        """脚本里的阈值必须与 deploy/alerts.yml 一致（改一处忘另一处会静默失配）。"""
+        rules = (_ROOT / "deploy" / "alerts.yml").read_text(encoding="utf-8")
+        self.assertIn("> 0.05", rules, "错误率阈值应为 5%")
+        self.assertIn("> 0.2", rules, "5xx 速率阈值应为 0.2 rps")
+        self.assertIn("> 500", rules, "P99 阈值应为 500ms")
+
+        drill = (_ROOT / "scripts" / "alert_drill.py").read_text(encoding="utf-8")
+        self.assertIn('"error_ratio": 0.05', drill)
+        self.assertIn('"server_error_rps": 0.2', drill)
+        self.assertIn('"p99_ms": 500.0', drill)
+

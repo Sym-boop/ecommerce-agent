@@ -1,0 +1,88 @@
+# Prometheus 告警规则（生产用；本地演练见 scripts/alert_drill.py）
+#
+# 设计原则：**只对「用户能感知 + 有人会去处理」的现象告警**。
+# 依赖不可用（Milvus 熔断）不单独告警 —— 系统设计上就是降级继续服务，
+# 告警它只会制造噪音；真正要告警的是「降级比例变高」这种影响质量的情况。
+groups:
+  - name: ecommerce-agent-slo
+    rules:
+      # 1) 错误率：5 分钟内 4xx+5xx 占比超过 5%
+      #    含 4xx 是因为本项目 4xx 常代表调用方参数问题，突增通常意味着接口契约变了
+      - alert: ApiErrorRateHigh
+        expr: |
+          sum(rate(http_requests_total{status=~"4..|5.."}[5m]))
+          /
+          clamp_min(sum(rate(http_requests_total[5m])), 1e-9)
+          > 0.05
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "接口错误率 > 5%（近 5 分钟）"
+          description: "错误率 {{ $value | humanizePercentage }}，先看 /metrics 里哪个 path/status 涨了。"
+
+      # 2) 5xx 单独一条：服务端错误说明是我们的问题，升级为 critical
+      - alert: ApiServerError
+        expr: sum(rate(http_requests_total{status=~"5.."}[5m])) > 0.2
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "服务端 5xx 持续出现（> 0.2 rps）"
+          description: "查 X-Request-ID 对应的日志，按 trace 串起来看。"
+
+      # 3) 延迟：P99 超过 500ms
+      #    阈值来自实测：50 并发下 P99 是 21ms，正常状态下留 20 倍余量
+      - alert: ApiLatencyHigh
+        expr: max(http_request_duration_ms{quantile="0.99"}) > 500
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "接口 P99 > 500ms"
+          description: "当前 {{ $value }}ms。先区分是 LLM 慢还是依赖慢。"
+
+      # 4) 降级比例：能力降级次数占调用次数 > 10%
+      #    这一条比「依赖挂了」有用得多 —— 依赖挂了但降级比例低，说明兜底正常
+      - alert: CapabilityDegradedHigh
+        expr: |
+          sum by (capability) (rate(capability_degraded_total[10m]))
+          /
+          clamp_min(sum by (capability) (rate(capability_calls_total[10m])), 1e-9)
+          > 0.10
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "能力 {{ $labels.capability }} 降级比例 > 10%"
+          description: "说明在大量走兜底路径，结果质量可能已经下降但接口仍是 200。"
+
+      # 5) 风控词表：依据标注不全 → fail-closed 下会拒绝放行，必须人工介入
+      - alert: BannedWordsBasisIncomplete
+        expr: banned_words_with_basis < banned_words_total
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "违禁词库存在未标注依据的条目"
+          description: "fail-closed 风控下这会拒绝放行，且合规上无法追溯法条。"
+
+      # 6) 存储：文档数掉到 0（切库/迁移事故最常见的表现）
+      - alert: StoreDocumentsEmpty
+        expr: store_documents == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "存储后端文档数为 0"
+          description: "切换存储后端后最常见的事故：迁移没成功但服务已经在用新库。"
+
+      # 7) 进程重启检测：uptime 抖动说明在反复重启（CrashLoop）
+      - alert: AppRestarted
+        expr: app_uptime_seconds < 60
+        for: 0m
+        labels:
+          severity: info
+        annotations:
+          summary: "进程启动不到 60 秒"
+          description: "如果频繁出现，说明在反复重启。"

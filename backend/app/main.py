@@ -41,6 +41,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.common import task_engine
+# 提前导入：让 uptime 以进程启动为起点，而不是首次请求
+from app.common import metrics_exporter  # noqa: E402,F401
 from app.api.video_router import router as video_router
 from app.api.copy_router import router as copy_router
 from app.api.image_router import router as image_router
@@ -166,13 +168,35 @@ async def actor_context_middleware(request, call_next):
     （实测：运营发起的生成被记成上一个请求的审查员）。
     中间件运行在请求任务的上下文中，配合 ContextVar 可保证按请求隔离。
     """
-    try:
-        from app.api.deps import resolve_actor
+    import time as _time
 
-        resolve_actor(request.headers.get("authorization"))
-    except Exception:  # noqa: BLE001
-        pass
-    return await call_next(request)
+    from app.common import metrics_exporter, tracing
+
+    # trace_id：客户端可传 X-Request-ID 做端到端串联，否则新建
+    tid = tracing.set_trace_id(request.headers.get("x-request-id", ""))
+    t0 = _time.perf_counter()
+    status = 500
+    try:
+        try:
+            from app.api.deps import resolve_actor
+
+            resolve_actor(request.headers.get("authorization"))
+        except Exception:  # noqa: BLE001
+            pass
+        response = await call_next(request)
+        status = response.status_code
+        response.headers["X-Request-ID"] = tid
+        return response
+    finally:
+        # 路径模板化：直接用真实路径会让 /ads/AD-123 变成无穷多时间序列
+        # 未匹配到路由时（404 扫描）不要用原始路径：否则每个随机路径都会
+        # 变成一条新时间序列，Prometheus 端会被打爆
+        route = request.scope.get("route")
+        path_label = getattr(route, "path", "") if route else "<unmatched>"
+        metrics_exporter.observe_request(
+            request.method, path_label, status,
+            (_time.perf_counter() - t0) * 1000,
+        )
 
 Path("data/media").mkdir(parents=True, exist_ok=True)
 app.mount("/media", StaticFiles(directory="data/media"), name="media")
@@ -281,6 +305,38 @@ def _start_health_refresher() -> None:
     )
     _health_thread.start()
     logger.info("依赖探活后台线程已启动（间隔 %ss）", _HEALTH_REFRESH_SECONDS)
+
+
+@app.get("/metrics/window", tags=["system"], include_in_schema=False)
+async def metrics_window(seconds: float = 60.0):
+    """窗口内的请求量/错误率（JSON）。
+
+    为什么单独一个接口：`/metrics` 里的 `http_requests_total` 是**累计值**，
+    单调递增 —— 用它算错误率，一次抖动会被永久稀释，而且**永远不会恢复**。
+    真实告警靠 Prometheus 的 `rate(...[5m])` 解决；本地没有 Prometheus 时，
+    由服务端直接给出窗口统计，供 `scripts/alert_drill.py` 做
+    「触发 → 恢复」的完整演练。
+    """
+    from app.common import metrics_exporter
+
+    return metrics_exporter.rates(seconds)
+
+
+@app.get("/metrics", tags=["system"], include_in_schema=False)
+async def prometheus_metrics():
+    """Prometheus 抓取端点（文本格式，content-type: text/plain; version=0.0.4）。
+
+    挂根路径而不是 `/api/v1/metrics`：Prometheus 默认抓 `/metrics`，
+    而且它不需要鉴权——生产上应由网关限制只允许监控网段访问。
+    """
+    from fastapi.responses import PlainTextResponse
+
+    from app.common import metrics_exporter
+
+    return PlainTextResponse(
+        metrics_exporter.render_prometheus(),
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+    )
 
 
 @app.get("/health", tags=["system"])
