@@ -21,6 +21,7 @@ python-multipart>=0.0.9
 
 # ---------- Agent 编排 ----------
 langgraph>=1.0,<2.0
+langgraph-checkpoint-mysql>=2.0  # 共享断点存储（多实例恢复审批）；需 MySQL
 
 # ---------- 向量库 ----------
 pymilvus>=2.4,<4.0

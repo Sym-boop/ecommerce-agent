@@ -3168,3 +3168,281 @@ class TestObservability(unittest.TestCase):
         self.assertIn('"server_error_rps": 0.2', drill)
         self.assertIn('"p99_ms": 500.0', drill)
 
+class TestCheckpointerBackend(unittest.TestCase):
+    """checkpointer 后端选择逻辑（不连库，用替身）。
+
+    为什么单独测：`SqliteSaver` 是**本地单文件** —— 多实例时请求落到另一台机器
+    就恢复不了断点审批，而且表现为「有时能恢复、有时不能」，最难排查。
+    所以「选哪个后端」这件事必须有测试，且降级必须在日志里喊出来。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(_BACKEND))
+        from app.agent import ad_graph
+
+        cls.ag = ad_graph
+
+    def setUp(self):
+        self._orig_env = os.environ.get("CHECKPOINTER_BACKEND")
+        self._orig_mysql = self.ag._build_mysql_checkpointer
+        self._orig_sqlite = self.ag._build_sqlite_checkpointer
+        self.calls: list[str] = []
+
+        def fake_mysql():
+            self.calls.append("mysql")
+            return "MYSQL_SAVER"
+
+        def fake_sqlite():
+            self.calls.append("sqlite")
+            return "SQLITE_SAVER"
+
+        self.ag._build_mysql_checkpointer = fake_mysql
+        self.ag._build_sqlite_checkpointer = fake_sqlite
+
+    def tearDown(self):
+        self.ag._build_mysql_checkpointer = self._orig_mysql
+        self.ag._build_sqlite_checkpointer = self._orig_sqlite
+        if self._orig_env is None:
+            os.environ.pop("CHECKPOINTER_BACKEND", None)
+        else:
+            os.environ["CHECKPOINTER_BACKEND"] = self._orig_env
+
+    def test_mysql_backend(self):
+        os.environ["CHECKPOINTER_BACKEND"] = "mysql"
+        self.assertEqual(self.ag._build_checkpointer(), "MYSQL_SAVER")
+        self.assertEqual(self.calls, ["mysql"])
+
+    def test_sqlite_backend(self):
+        os.environ["CHECKPOINTER_BACKEND"] = "sqlite"
+        self.assertEqual(self.ag._build_checkpointer(), "SQLITE_SAVER")
+        self.assertNotIn("mysql", self.calls)
+
+    def test_memory_backend(self):
+        os.environ["CHECKPOINTER_BACKEND"] = "memory"
+        saver = self.ag._build_checkpointer()
+        self.assertEqual(type(saver).__name__, "InMemorySaver")
+
+    def test_mysql_failure_falls_back_to_sqlite(self):
+        """MySQL 连不上时降级到 sqlite，而不是直接崩。"""
+        def boom():
+            raise RuntimeError("MySQL 不可达")
+
+        self.ag._build_mysql_checkpointer = boom
+        os.environ["CHECKPOINTER_BACKEND"] = "mysql"
+        self.assertEqual(self.ag._build_checkpointer(), "SQLITE_SAVER")
+
+
+def _mysql_reachable() -> bool:
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(_ROOT / ".env", override=False)
+        import pymysql
+        conn = pymysql.connect(host=os.getenv("MYSQL_HOST", "127.0.0.1"),
+                               port=int(os.getenv("MYSQL_PORT", "3306")),
+                               user=os.getenv("MYSQL_USER", "root"),
+                               password=os.getenv("MYSQL_PASSWORD", ""),
+                               connect_timeout=3)
+        conn.close()
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+@unittest.skipUnless(_mysql_reachable(), "MySQL 不可达，跳过共享断点集成测试")
+class TestMySQLCheckpointerCrossInstance(unittest.TestCase):
+    """跨实例恢复：两个**独立 saver 实例**（模拟两台机器）共用 MySQL 断点。
+
+    这是「多实例能不能恢复审批」的唯一硬证据：
+        A 跑到 interrupt → B 用全新连接读断点 → B 恢复成功
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(_BACKEND))
+        from dotenv import load_dotenv
+        load_dotenv(_ROOT / ".env", override=False)
+
+    def _new_saver(self):
+        import pymysql
+        from langgraph.checkpoint.mysql.pymysql import PyMySQLSaver
+
+        host = os.getenv("MYSQL_HOST", "127.0.0.1")
+        port = int(os.getenv("MYSQL_PORT", "3306"))
+        user = os.getenv("MYSQL_USER", "root")
+        password = os.getenv("MYSQL_PASSWORD", "")
+        db = os.getenv("CHECKPOINT_MYSQL_DATABASE", "ecommerce_agent_ckpt")
+
+        root = pymysql.connect(host=host, port=port, user=user, password=password,
+                               autocommit=True, connect_timeout=3)
+        with root.cursor() as cur:
+            cur.execute(f"CREATE DATABASE IF NOT EXISTS `{db}` DEFAULT CHARACTER SET utf8mb4")
+        root.close()
+
+        conn = pymysql.connect(host=host, port=port, user=user, password=password,
+                               database=db, charset="utf8mb4", autocommit=True,
+                               connect_timeout=3)
+        saver = PyMySQLSaver(conn)
+        saver.setup()
+        return saver
+
+    def _graph(self, saver):
+        from typing import TypedDict
+
+        from langgraph.graph import END, START, StateGraph
+        from langgraph.types import interrupt
+
+        class S(TypedDict, total=False):
+            step: str
+            decision: str
+
+        def gen(state):
+            return {"step": "generated"}
+
+        def review(state):
+            decision = interrupt({"ask": "approve?"})
+            return {"decision": decision, "step": "reviewed"}
+
+        g = StateGraph(S)
+        g.add_node("gen", gen)
+        g.add_node("review", review)
+        g.add_edge(START, "gen")
+        g.add_edge("gen", "review")
+        g.add_edge("review", END)
+        return g.compile(checkpointer=saver)
+
+    def test_resume_from_another_instance(self):
+        from langgraph.types import Command
+
+        tid = f"test-{time.time_ns()}"
+        cfg = {"configurable": {"thread_id": tid}}
+
+        # 实例 A：跑到断点
+        ra = self._graph(self._new_saver()).invoke({"step": "init"}, cfg)
+        self.assertIn("__interrupt__", ra, "应停在 interrupt")
+
+        # 实例 B：全新连接读断点
+        gb = self._graph(self._new_saver())
+        st = gb.get_state(cfg)
+        self.assertEqual(st.next, ("review",), "另一实例应能看到断点位置")
+        self.assertEqual(st.values.get("step"), "generated")
+
+        # 实例 B：恢复
+        rb = gb.invoke(Command(resume="approve"), cfg)
+        self.assertEqual(rb.get("decision"), "approve")
+        self.assertEqual(rb.get("step"), "reviewed")
+
+class TestMediaStore(unittest.TestCase):
+    """媒体存储抽象：本地 / S3。
+
+    S3 后端用**假 client** 注入来测：这类适配层的 bug 几乎都在参数上
+    （Bucket/Key 前缀/ContentType/预签名参数），用假 client 就能测到位，
+    不必真连对象存储。真连反而测不出参数错误（S3 大多数参数都是宽松的）。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(_BACKEND))
+        from app.common import media_store
+
+        cls.ms = media_store
+
+    def setUp(self):
+        self._tmp = tempfile.mkdtemp(prefix="dsh_media_")
+        self._orig = os.environ.get("MEDIA_BACKEND")
+        self.ms.reset_store(None)
+
+    def tearDown(self):
+        if self._orig is None:
+            os.environ.pop("MEDIA_BACKEND", None)
+        else:
+            os.environ["MEDIA_BACKEND"] = self._orig
+        self.ms.reset_store(None)
+        shutil.rmtree(self._tmp, ignore_errors=True)
+
+    def _write(self, name="a.png", data=b"PNGDATA"):
+        p = Path(self._tmp) / name
+        p.write_bytes(data)
+        return p
+
+    # ---------- local ----------
+    def test_local_publish_and_url(self):
+        store = self.ms.LocalMediaStore(root=Path(self._tmp))
+        src = self._write()
+        url = store.publish(src, "images/a.png")
+        self.assertEqual(url, "/media/images/a.png")
+        self.assertTrue((Path(self._tmp) / "images/a.png").exists())
+        self.assertTrue(store.exists("images/a.png"))
+        self.assertTrue(store.delete("images/a.png"))
+        self.assertFalse(store.exists("images/a.png"))
+
+    def test_default_backend_is_local(self):
+        os.environ.pop("MEDIA_BACKEND", None)
+        self.assertEqual(self.ms.get_media_store(force=True).name, "local")
+
+    # ---------- s3（假 client） ----------
+    class _FakeS3:
+        def __init__(self):
+            self.puts: list[dict] = []
+            self.presigns: list[dict] = []
+            self.deleted: list[dict] = []
+            self.heads: list[dict] = []
+
+        def put_object(self, **kw):
+            self.puts.append(kw)
+            return {"ETag": "x"}
+
+        def generate_presigned_url(self, op, Params=None, ExpiresIn=None):
+            self.presigns.append({"op": op, "Params": Params, "ExpiresIn": ExpiresIn})
+            return f"https://cdn.example.com/{Params['Key']}?sig=abc"
+
+        def head_object(self, **kw):
+            self.heads.append(kw)
+            return {"ContentLength": 1}
+
+        def delete_object(self, **kw):
+            self.deleted.append(kw)
+            return {}
+
+    def test_s3_publish_uses_prefix_and_content_type(self):
+        fake = self._FakeS3()
+        store = self.ms.S3MediaStore(bucket="b1", prefix="ads", client=fake, expires=600)
+        src = self._write()
+        url = store.publish(src, "images/a.png")
+
+        self.assertEqual(len(fake.puts), 1)
+        put = fake.puts[0]
+        self.assertEqual(put["Bucket"], "b1")
+        self.assertEqual(put["Key"], "ads/images/a.png", "必须带前缀")
+        self.assertEqual(put["ContentType"], "image/png", "ContentType 错了浏览器会当附件下载")
+        self.assertEqual(put["Body"], b"PNGDATA")
+
+        self.assertEqual(len(fake.presigns), 1)
+        self.assertEqual(fake.presigns[0]["ExpiresIn"], 600)
+        self.assertTrue(url.startswith("https://cdn.example.com/ads/images/a.png"))
+
+    def test_s3_url_for_does_not_upload(self):
+        fake = self._FakeS3()
+        store = self.ms.S3MediaStore(bucket="b1", client=fake)
+        url = store.url_for("videos/x.mp4")
+        self.assertEqual(fake.puts, [], "只取 URL 不应触发上传")
+        self.assertIn("videos/x.mp4", url)
+
+    def test_s3_missing_bucket_raises(self):
+        with self.assertRaises(ValueError):
+            self.ms.S3MediaStore(bucket="")
+        # 通过环境变量走工厂时，缺 bucket 也要明确报错，而不是静默用 local
+        os.environ["MEDIA_BACKEND"] = "s3"
+        os.environ.pop("MEDIA_S3_BUCKET", None)
+        with self.assertRaises(ValueError):
+            self.ms.get_media_store(force=True)
+
+    def test_unknown_backend_falls_back_local(self):
+        os.environ["MEDIA_BACKEND"] = "ftp"
+        self.assertEqual(self.ms.get_media_store(force=True).name, "local")
+
+    def test_content_type_map(self):
+        self.assertEqual(self.ms._guess_content_type("a.PNG"), "image/png")
+        self.assertEqual(self.ms._guess_content_type("b.mp4"), "video/mp4")
+        self.assertEqual(self.ms._guess_content_type("c.bin"), "application/octet-stream")
+

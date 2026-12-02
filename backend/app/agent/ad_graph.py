@@ -182,7 +182,10 @@ def gen_image_node(state: AdGenState) -> dict:
         logger.warning("图文生成失败: %s", exc)
         return {"image": {"error": f"图文生成失败：{exc}"}}
 
-    return {"image": {"url": f"/media/images/{Path(path).name}", "path": path}}
+    from app.common import media_store
+
+    url = media_store.get_media_store().publish(path, f"images/{Path(path).name}")
+    return {"image": {"url": url, "path": path}}
 
 
 def gen_video_node(state: AdGenState) -> dict:
@@ -209,7 +212,10 @@ def gen_video_node(state: AdGenState) -> dict:
         logger.warning("视频生成失败: %s", exc)
         return {"video": {"error": f"视频生成失败：{exc}"}}
 
-    return {"video": {"url": f"/media/videos/{Path(path).name}", "path": path}}
+    from app.common import media_store
+
+    url = media_store.get_media_store().publish(path, f"videos/{Path(path).name}")
+    return {"video": {"url": url, "path": path}}
 
 
 def finish(state: AdGenState) -> dict:
@@ -274,29 +280,96 @@ def _next_asset(state: AdGenState) -> str:
 # 再也恢复不了。所以这里优先用持久化的 SqliteSaver，落盘到
 # <仓库根>/data/graph_checkpoints.sqlite；sqlite 依赖缺失时回退内存并告警。
 
-def _build_checkpointer():
+def _build_mysql_checkpointer():
+    """MySQL 共享 checkpointer（多实例可用）。
+
+    **为什么需要它**：`SqliteSaver` 落本地单文件 —— 请求落到另一台机器就恢复不了
+    断点审批，加机器反而更糟（有的实例能恢复、有的不能，行为不确定）。
+
+    **为什么单独一个库**：checkpointer 的建表语句用服务端默认排序规则
+    （MySQL 8 是 `utf8mb4_0900_ai_ci`），而业务库是 `utf8mb4_unicode_ci`。
+    混在同一个库里，联表/比较会报 `Illegal mix of collations`（实测踩过）。
+    所以断点默认落在 `CHECKPOINT_MYSQL_DATABASE`（默认 `ecommerce_agent_ckpt`），
+    与业务数据物理隔离 —— 顺带的好处是断点数据可以独立备份/清理。
+    """
+    import os
+
+    import pymysql
+    from langgraph.checkpoint.mysql.pymysql import PyMySQLSaver
+
+    host = os.getenv("MYSQL_HOST", "127.0.0.1")
+    port = int(os.getenv("MYSQL_PORT", "3306"))
+    user = os.getenv("MYSQL_USER", "root")
+    password = os.getenv("MYSQL_PASSWORD", "")
+    db = os.getenv("CHECKPOINT_MYSQL_DATABASE", "ecommerce_agent_ckpt")
+
+    # 建库（不指定 collation，沿用服务端默认，避免与业务库混用）
+    root = pymysql.connect(host=host, port=port, user=user, password=password,
+                           autocommit=True, connect_timeout=5)
     try:
-        import sqlite3
-        from pathlib import Path
+        with root.cursor() as cur:
+            cur.execute(f"CREATE DATABASE IF NOT EXISTS `{db}` DEFAULT CHARACTER SET utf8mb4")
+    finally:
+        root.close()
 
-        from langgraph.checkpoint.sqlite import SqliteSaver
+    conn = pymysql.connect(host=host, port=port, user=user, password=password,
+                           database=db, charset="utf8mb4", autocommit=True,
+                           connect_timeout=5)
+    saver = PyMySQLSaver(conn)
+    saver.setup()          # 幂等建表
+    logger.info("LangGraph checkpointer: PyMySQLSaver（共享，%s:%s/%s）", host, port, db)
+    return saver
 
-        db_path = Path("data") / "graph_checkpoints.sqlite"
-        if not db_path.parent.exists():
-            db_path = Path(__file__).resolve().parents[3] / db_path
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-        # check_same_thread=False：uvicorn 可能在非创建线程里调用
-        conn = sqlite3.connect(str(db_path), check_same_thread=False)
-        saver = SqliteSaver(conn)
-        logger.info("LangGraph checkpointer: SqliteSaver（持久化，%s）", db_path)
-        return saver
+
+def _build_sqlite_checkpointer():
+    import sqlite3
+    from pathlib import Path
+
+    from langgraph.checkpoint.sqlite import SqliteSaver
+
+    db_path = Path("data") / "graph_checkpoints.sqlite"
+    if not db_path.parent.exists():
+        db_path = Path(__file__).resolve().parents[3] / db_path
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    # check_same_thread=False：uvicorn 可能在非创建线程里调用
+    conn = sqlite3.connect(str(db_path), check_same_thread=False)
+    saver = SqliteSaver(conn)
+    logger.info("LangGraph checkpointer: SqliteSaver（单机，%s）", db_path)
+    return saver
+
+
+def _build_checkpointer():
+    """按 `CHECKPOINTER_BACKEND` 选择：mysql（推荐）/ sqlite / memory。
+
+    默认 `mysql`：只有共享存储才能多实例恢复审批。连不上 MySQL 时逐级降级并**大声告警**
+    —— 降级成 Sqlite/InMemory 后多实例会静默失效，必须在日志里看得出来。
+    """
+    import os
+
+    backend = (os.getenv("CHECKPOINTER_BACKEND", "mysql") or "mysql").strip().lower()
+
+    if backend == "memory":
+        from langgraph.checkpoint.memory import InMemorySaver
+
+        logger.warning("LangGraph checkpointer: InMemorySaver（仅测试；重启即失，不可多实例）")
+        return InMemorySaver()
+
+    if backend == "mysql":
+        try:
+            return _build_mysql_checkpointer()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "MySQL checkpointer 不可用（%s），降级为 SqliteSaver："
+                "**多实例部署下断点审批会失效**", exc)
+
+    try:
+        return _build_sqlite_checkpointer()
     except Exception as exc:  # noqa: BLE001
         from langgraph.checkpoint.memory import InMemorySaver
 
         logger.warning(
             "SqliteSaver 不可用（%s），回退 InMemorySaver："
-            "断点审批将无法跨进程/重启恢复，多 worker 部署会失效", exc,
-        )
+            "断点审批将无法跨进程/重启恢复，多 worker 部署会失效", exc)
         return InMemorySaver()
 
 

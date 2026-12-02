@@ -353,3 +353,13 @@ async def backend_api():
 
     return {"code": 0, "msg": "ok", "data": store_backend.backend_info()}
 
+@router.get("/media")
+async def media_backend_api():
+    """当前媒体存储后端（local / s3），不含密钥。
+
+    多实例部署时这一项必须不是 local —— 否则 B 实例读不到 A 实例生成的海报。
+    """
+    from app.common import media_store
+
+    return {"code": 0, "msg": "ok", "data": media_store.describe()}
+
