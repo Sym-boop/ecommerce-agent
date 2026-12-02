@@ -330,3 +330,15 @@ async def rbac_matrix(actor: Actor = Depends(deps.current_actor)):
     """角色权限矩阵 + 当前登录角色。"""
     return ok({**rbac.describe(), "current": actor.to_dict(),
                "current_permissions": sorted(rbac.permissions_for(actor.role))})
+
+@router.get("/provenance")
+async def provenance_api():
+    """数据来源全景：各类数据的现状、已登记批次、以及「已接入 / 预留」的边界。
+
+    这个接口是「数据从哪来」的**证据页**：条数直接读库/读文件，不是写死的常量。
+    同时显式区分 available 与 reserved —— 预留的来源不会被说成已接入。
+    """
+    from app.common import provenance
+
+    return {"code": 0, "msg": "ok", "data": provenance.summary()}
+

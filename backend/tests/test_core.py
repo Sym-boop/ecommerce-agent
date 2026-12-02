@@ -2986,3 +2986,93 @@ class TestRerankToggle(unittest.TestCase):
                          "打开开关后应仍处于「未尝试」状态，否则永远不会加载")
         self.assertIsNone(self.r._load_error)
 
+class TestDataProvenance(unittest.TestCase):
+    """数据来源与入库溯源。
+
+    这是「数据从哪来」的代码依据：来源要能登记、能汇总、能区分「已接入/预留」。
+    测试刻意验证「预留来源不会被算成已接入」——这条比数字重要。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(_ROOT))
+        from app.common import provenance
+
+        cls.pv = provenance
+
+    def setUp(self):
+        self._tmp = tempfile.mkdtemp(prefix="dsh_prov_")
+        self._orig = os.environ.get("PROVENANCE_LOG")
+        os.environ["PROVENANCE_LOG"] = str(Path(self._tmp) / "provenance.jsonl")
+
+    def tearDown(self):
+        if self._orig is None:
+            os.environ.pop("PROVENANCE_LOG", None)
+        else:
+            os.environ["PROVENANCE_LOG"] = self._orig
+        shutil.rmtree(self._tmp, ignore_errors=True)
+
+    def test_record_and_summary(self):
+        self.pv.record(self.pv.KIND_CORPUS, "synthetic_sample", count=10, note="t1")
+        self.pv.record(self.pv.KIND_METRICS, "report_file", count=4, note="t2")
+        s = self.pv.summary()
+        self.assertEqual(s["registered"]["rows_by_kind"].get("corpus"), 10)
+        self.assertEqual(s["registered"]["rows_by_kind"].get("metrics"), 4)
+        self.assertEqual(len(s["recent"]), 2)
+
+    def test_reserved_sources_not_claimed_as_available(self):
+        s = self.pv.summary()
+        available = set(s["boundaries"]["available"])
+        reserved = set(s["boundaries"]["reserved"])
+        self.assertIn("marketing_api_report", reserved, "API 拉取尚未接入，必须列为预留")
+        self.assertIn("third_party", reserved, "第三方数据服务未采购，必须列为预留")
+        self.assertFalse(available & reserved, "同一来源不能既算已接入又算预留")
+        self.assertIn("csv_import", available)
+
+    def test_unknown_source_still_recorded(self):
+        """未知来源编码不阻断业务，但要留痕（便于发现拼错）。"""
+        entry = self.pv.record(self.pv.KIND_PRODUCT, "not_a_real_source", count=1)
+        self.assertEqual(entry["source"], "not_a_real_source")
+        self.assertEqual(len(self.pv.entries(kind=self.pv.KIND_PRODUCT)), 1)
+
+
+class TestMetricsIdempotencyOnReimport(unittest.TestCase):
+    """效果回流幂等：同一份报表重推，累计值不能翻倍。
+
+    主键 (ad_id, platform, date) —— 平台重推覆盖而非累加。
+    这条如果坏了，曝光会翻倍、CTR/CVR 全错（业务上最难发现的一类 bug）。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(_ROOT))
+        from app.common import metrics_ingest
+
+        cls.mi = metrics_ingest
+
+    def test_same_report_twice_keeps_totals(self):
+        # 回传要求素材必须存在（否则数据挂不到素材上，会被静默丢弃）：
+        # 先在隔离数据目录里造一条，再用它的真实 ID
+        from app.common import ad_store
+
+        ad = ad_store.add_ad(ad_type="copy", title="幂等探针物料",
+                             platform="qianchuan", stage="delivered",
+                             dedupe=False)["id"]
+        rows = [
+            {"ad_id": ad, "platform": "qianchuan", "date": "2026-01-01",
+             "impressions": 1000, "clicks": 50, "spend": 88.5, "conversions": 5},
+            {"ad_id": ad, "platform": "qianchuan", "date": "2026-01-02",
+             "impressions": 1200, "clicks": 60, "spend": 90.0, "conversions": 6},
+        ]
+        self.mi.record_batch(rows)
+        first = self.mi._totals(ad)
+        # 重推同一份报表
+        self.mi.record_batch(rows)
+        second = self.mi._totals(ad)
+
+        self.assertEqual(first["impressions"], 2200)
+        self.assertEqual(second["impressions"], first["impressions"],
+                         "重推同一天的数据必须覆盖，不能累加")
+        self.assertEqual(second["clicks"], first["clicks"])
+        self.assertEqual(second["conversions"], first["conversions"])
+
