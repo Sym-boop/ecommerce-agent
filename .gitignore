@@ -108,3 +108,6 @@ data/adgen_sessions.json
 向量检索AB实测报告.md
 data/vector_index/
 data/synthetic/
+backups/
+data/rollback_*
+data_lost_*
