@@ -172,6 +172,16 @@ export function getPlatformDeliveries(key) {
 
 // ---------- 商品目录（广告生成页：选择 / 自定义商品） ----------
 
+/** 商品库分页搜索：{q, category, page, page_size} → {items,total,has_more,categories} */
+export function searchProducts(params = {}) {
+  return request.get('/products/search', { params })
+}
+
+/** 类目清单与数量（筛选下拉用） */
+export function getProductCategories() {
+  return request.get('/products/categories')
+}
+
 /** 商品列表（内置清单 + 自定义商品） */
 export function listProducts() {
   return request.get('/products')

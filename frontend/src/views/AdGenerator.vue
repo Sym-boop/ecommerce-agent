@@ -50,22 +50,15 @@
         <template #header>选择商品</template>
 
         <el-form label-position="top">
-          <el-form-item label="商品（内置清单，可自定义）" required>
+          <el-form-item label="商品（从商品库选择，或自定义）" required>
             <div class="product-row">
-              <el-select
-                v-model="selectedProductId"
-                placeholder="请选择商品"
-                filterable
-                style="flex: 1"
-                @change="onProductChange"
+              <el-button
+                class="product-pick-btn"
+                :icon="Search"
+                @click="pickerVisible = true"
               >
-                <el-option
-                  v-for="p in products"
-                  :key="p.id"
-                  :label="`${p.name}${p.category ? ' · ' + p.category : ''}`"
-                  :value="p.id"
-                />
-              </el-select>
+                {{ product ? '重新选择商品' : `从商品库选择（共 ${productTotal} 个）` }}
+              </el-button>
               <el-button :icon="Plus" @click="customVisible = true">自定义商品</el-button>
             </div>
           </el-form-item>
@@ -80,6 +73,12 @@
               卖点：{{ product.sell_points.join(' / ') }}
             </div>
           </div>
+
+          <ProductPicker
+            v-model="pickerVisible"
+            :selected-id="selectedProductId"
+            @select="onPickProduct"
+          />
 
           <el-form-item label="目标平台">
             <el-radio-group v-model="platform" @change="onPlatformChange">
@@ -461,14 +460,14 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   MagicStick, Clock, ArrowRight, ArrowLeft, Plus, Refresh, RefreshRight, RefreshLeft,
   PictureFilled, VideoCameraFilled, Promotion, Delete, VideoPause,
-  CircleCheck, CircleClose, Warning,
-} from '@element-plus/icons-vue'
+  CircleCheck, CircleClose, Warning, Search } from '@element-plus/icons-vue'
 import {
   listProducts, createProduct, listHistory,
   adgenCopy,
   getAdgenTemplates, adgenReview, adgenAsset, adgenAssetStatus, adgenImport,
   adgenSave, adgenPause, adgenDiscard,
 } from '@/api'
+import ProductPicker from '@/components/ProductPicker.vue'
 import { formatTime, mediaUrl } from '@/utils/format'
 
 defineOptions({ name: 'AdGenerator' })
@@ -483,6 +482,10 @@ const selectedProductId = ref('')
 const product = ref(null)
 const keyword = ref('')
 const customVisible = ref(false)
+
+/* 商品库选择器：搜索 / 分页 / 滚动加载 */
+const pickerVisible = ref(false)
+const productTotal = ref(0)
 const creatingProduct = ref(false)
 const customForm = ref({ name: '', category: '', sell_points: '', price: undefined })
 
@@ -549,6 +552,8 @@ const reviewIcon = computed(() => {
 async function fetchProducts() {
   try {
     products.value = (await listProducts()) || []
+    // 总数用于按钮文案「共 N 个」，让用户知道有量可搜
+    productTotal.value = products.value.length
   } catch {
     products.value = []
   }
@@ -560,6 +565,14 @@ async function fetchHistory() {
   } catch {
     historyRecords.value = []
   }
+}
+
+function onPickProduct(p) {
+  if (!p) return
+  // 商品库里选中的对象直接就是商品数据，不需要再查一次
+  selectedProductId.value = p.id
+  product.value = p
+  ElMessage.success(`已选择：${p.name}`)
 }
 
 function onProductChange(id) {
@@ -842,6 +855,11 @@ onMounted(loadTemplates)
 </script>
 
 <style scoped>
+.product-pick-btn {
+  flex: 1;
+  justify-content: flex-start;
+}
+
 .tpl-hint {
   margin-top: 4px;
   font-size: 12px;
@@ -1016,4 +1034,27 @@ onMounted(loadTemplates)
   padding: 14px 18px; box-shadow: 0 4px 14px rgba(29, 43, 79, 0.06);
 }
 .action-hint { font-size: 12px; color: #909399; }
+
+/* ── 响应式兜底（桌面端优先，窄屏只保证不塌）──────────────────────── */
+/* 目标不是"手机上好看"，而是"窄屏不崩、能看懂"：两列变一列、内边距收窄 */
+@media (max-width: 1100px) {
+  :deep(.gen-grid),
+  :deep(.platform-grid),
+  :deep(.approval-layout) {
+    grid-template-columns: 1fr !important;
+  }
+}
+
+@media (max-width: 768px) {
+  :deep(.gen-card) {
+    padding-left: 12px;
+    padding-right: 12px;
+  }
+  :deep(.gen-hero-title) {
+    font-size: 20px;
+  }
+  :deep(.gen-hero-desc) {
+    font-size: 12.5px;
+  }
+}
 </style>

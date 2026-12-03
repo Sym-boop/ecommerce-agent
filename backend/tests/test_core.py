@@ -3446,3 +3446,62 @@ class TestMediaStore(unittest.TestCase):
         self.assertEqual(self.ms._guess_content_type("b.mp4"), "video/mp4")
         self.assertEqual(self.ms._guess_content_type("c.bin"), "application/octet-stream")
 
+class TestProductSearch(unittest.TestCase):
+    """商品库分页/搜索（用于前端滚动列表）。
+
+    为什么要测分页边界：前端是「滚到底加载下一页」的，一旦 `has_more` 算错，
+    用户会看到重复项或者永远加载不完——这类 bug 在演示时最难当场解释。
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(_BACKEND))
+        from app.common import product_store
+
+        cls.ps = product_store
+
+    def test_catalog_loaded(self):
+        items = self.ps.list_products()
+        self.assertGreaterEqual(len(items), 20, "商品库应有足够条目供分页演示")
+        # 生成样例必须带来源标记，否则分不清哪些是真实商品
+        sources = {p.get("source") for p in items}
+        self.assertIn("catalog", sources)
+        if (_ROOT / "data" / "raw" / "our_products_extra.csv").exists():
+            self.assertIn("sample_catalog", sources)
+
+    def test_pagination_no_overlap_and_correct_has_more(self):
+        page1 = self.ps.search_products(page=1, page_size=10)
+        page2 = self.ps.search_products(page=2, page_size=10)
+        self.assertEqual(len(page1["items"]), 10)
+        ids1 = {p["id"] for p in page1["items"]}
+        ids2 = {p["id"] for p in page2["items"]}
+        self.assertFalse(ids1 & ids2, "两页之间不能有重复商品")
+        # 总数固定，has_more 必须与「还有没有下一页」一致
+        total = page1["total"]
+        last_page = (total + 9) // 10
+        last = self.ps.search_products(page=last_page, page_size=10)
+        self.assertFalse(last["has_more"], "最后一页 has_more 必须为 False")
+
+    def test_search_matches_name_and_category(self):
+        r = self.ps.search_products(q="保温", page_size=50)
+        self.assertGreater(r["total"], 0)
+        for item in r["items"]:
+            blob = f"{item['name']}{item['category']}" + "".join(item.get("sell_points") or [])
+            self.assertIn("保温", blob, "搜索结果必须真的包含关键词")
+
+    def test_category_filter(self):
+        cats = self.ps.list_categories()
+        self.assertTrue(cats)
+        target = cats[0]["name"]
+        r = self.ps.search_products(category=target, page_size=100)
+        self.assertEqual(r["total"], cats[0]["count"], "按类目筛选的条数应与类目统计一致")
+        for item in r["items"]:
+            self.assertEqual(item["category"], target)
+
+    def test_page_size_is_clamped(self):
+        """page_size 上限 100：防止前端传 100000 把整库拉下来。"""
+        r = self.ps.search_products(page=1, page_size=100000)
+        self.assertLessEqual(len(r["items"]), 100)
+        r0 = self.ps.search_products(page=1, page_size=0)
+        self.assertGreaterEqual(r0["page_size"], 1)
+

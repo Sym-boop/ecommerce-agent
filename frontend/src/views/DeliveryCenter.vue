@@ -336,7 +336,8 @@
                 </div>
               </template>
               <el-empty v-if="deliveries.length === 0" description="该平台暂无投放批次" :image-size="80" />
-              <el-timeline v-else>
+              <el-skeleton v-if="loadingPlatform" :rows="4" animated style="padding: 8px 4px" />
+              <el-timeline v-if="!loadingPlatform">
                 <el-timeline-item
                   v-for="d in deliveries"
                   :key="d.batch_id"
@@ -466,6 +467,8 @@ const selected = ref([])
 const budget = ref(10000)
 const budgetConfig = ref(null)
 const submitting = ref(false)
+// 页面数据加载中（用于骨架屏）
+const loadingPlatform = ref(false)
 const latest = ref(null)
 
 // 店铺信息（按平台区分，落盘到 data/stores/<platform>.json）+ 投递预检
@@ -542,6 +545,7 @@ function exitPlatform() {
 }
 
 async function loadPlatform() {
+  loadingPlatform.value = true
   if (!current.value) return
   simulateResult.value = null
   const [ads, dels, detail] = await Promise.all([
@@ -927,4 +931,27 @@ onMounted(async () => {
 .check-name { color: #4b5563; }
 .check-detail { color: #909399; font-style: normal; font-size: 12px; }
 .mono { font-family: Consolas, Monaco, monospace; font-size: 12px; color: #606266; }
+
+/* ── 响应式兜底（桌面端优先，窄屏只保证不塌）──────────────────────── */
+/* 目标不是"手机上好看"，而是"窄屏不崩、能看懂"：两列变一列、内边距收窄 */
+@media (max-width: 1100px) {
+  :deep(.gen-grid),
+  :deep(.platform-grid),
+  :deep(.approval-layout) {
+    grid-template-columns: 1fr !important;
+  }
+}
+
+@media (max-width: 768px) {
+  :deep(.gen-card) {
+    padding-left: 12px;
+    padding-right: 12px;
+  }
+  :deep(.gen-hero-title) {
+    font-size: 20px;
+  }
+  :deep(.gen-hero-desc) {
+    font-size: 12.5px;
+  }
+}
 </style>

@@ -250,6 +250,7 @@
         </div>
       </el-alert>
 
+      <el-skeleton v-if="pendingLoading" :rows="5" animated style="padding: 8px 4px" />
       <el-empty v-if="!pendingLoading && pendingList.length === 0" description="暂无待审批广告，完成审查处置后会自动汇聚到这里" />
 
       <el-space v-else direction="vertical" fill :size="14" style="display: flex">
@@ -1074,5 +1075,28 @@ onBeforeUnmount(() => {
   gap: 10px;
   margin-bottom: 12px;
   font-size: 13px;
+}
+
+/* ── 响应式兜底（桌面端优先，窄屏只保证不塌）──────────────────────── */
+/* 目标不是"手机上好看"，而是"窄屏不崩、能看懂"：两列变一列、内边距收窄 */
+@media (max-width: 1100px) {
+  :deep(.gen-grid),
+  :deep(.platform-grid),
+  :deep(.approval-layout) {
+    grid-template-columns: 1fr !important;
+  }
+}
+
+@media (max-width: 768px) {
+  :deep(.gen-card) {
+    padding-left: 12px;
+    padding-right: 12px;
+  }
+  :deep(.gen-hero-title) {
+    font-size: 20px;
+  }
+  :deep(.gen-hero-desc) {
+    font-size: 12.5px;
+  }
 }
 </style>

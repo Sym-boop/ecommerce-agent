@@ -24,6 +24,7 @@
       <el-button :icon="Refresh" :loading="loading" @click="fetchAds">刷新</el-button>
     </div>
 
+    <el-skeleton v-if="loading" :rows="6" animated style="padding: 8px 4px" />
     <el-empty
       v-if="!loading && groups.length === 0"
       description="暂无已发售的广告物料，可前往「文案 / 图文 / 视频生成」页面创作"

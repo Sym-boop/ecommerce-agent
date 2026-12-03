@@ -151,3 +151,20 @@ async def import_products_api(payload: dict | None = None):
         "preview": created[:20] if dry_run else [],
     })
 
+@router.get("/search")
+async def search_products_api(q: str = "", category: str = "",
+                              page: int = 1, page_size: int = 20):
+    """商品库分页搜索：关键词同时匹配名称/类目/卖点/SKU。
+
+    单独一个接口而不是改 `/products`：后者被多处按"全量数组"消费，
+    改返回结构会悄悄破坏调用方（这类兼容问题最典型）。
+    """
+    return ok(product_store.search_products(q=q, category=category,
+                                            page=page, page_size=page_size))
+
+
+@router.get("/categories")
+async def product_categories_api():
+    """类目清单与数量（前端筛选用）。"""
+    return ok(product_store.list_categories())
+

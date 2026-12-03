@@ -38,6 +38,19 @@ export default defineConfig({
   build: {
     target: 'es2018',
     sourcemap: false,
-    chunkSizeWarningLimit: 1500,
+    // 拆包：Element Plus / Vue 运行时单独成块。它们几乎不变，浏览器可长期缓存，
+    // 页面代码改动不会让这 1.2MB 重新下载。
+    // 注意：这个文件里**只能有一个 build 键** —— 之前插了第二个，
+    // 后写的把 manualChunks 覆盖掉了，构建产物毫无变化（踩过）。
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          'vendor-vue': ['vue', 'vue-router', 'pinia'],
+          'vendor-element': ['element-plus', '@element-plus/icons-vue'],
+          'vendor-axios': ['axios'],
+        },
+      },
+    },
+    chunkSizeWarningLimit: 900,
   },
 })

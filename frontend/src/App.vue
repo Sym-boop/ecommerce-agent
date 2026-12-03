@@ -3,6 +3,11 @@
   <router-view v-if="isPublicPage" />
 
   <el-container v-else class="app-shell">
+    <div v-if="narrow" class="narrow-tip">
+      <el-icon><Warning /></el-icon>
+      <span>当前界面按 1280px 以上的运营台设计，窄屏下布局会拥挤；建议用电脑或横屏查看。</span>
+      <el-button link size="small" @click="dismissNarrow">知道了</el-button>
+    </div>
     <el-header class="app-header" height="56px">
       <div class="brand">
         <el-icon :size="22"><Shop /></el-icon>
@@ -111,15 +116,33 @@
 </template>
 
 <script setup>
-import { computed, onMounted, watch } from 'vue'
+import { computed, onMounted, watch, ref, onUnmounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElNotification, ElMessage, ElMessageBox } from 'element-plus'
-import { ArrowDown } from '@element-plus/icons-vue'
+import { ArrowDown, Warning } from '@element-plus/icons-vue'
 import { useAppStore } from '@/stores/app'
 import { useTaskStore } from '@/stores/task'
 import { useApprovalStore } from '@/stores/approval'
 import { useAuthStore } from '@/stores/auth'
 import { APPROVAL_TYPE_META } from '@/utils/format'
+
+// 窄屏兜底：这个后台是给运营在电脑上用的，没做完整响应式。
+// 与其假装适配、让小屏挤成一团，不如明确提示。
+const NARROW_WIDTH = 1280
+const narrow = ref(false)
+const narrowDismissed = ref(false)
+function checkWidth() {
+  narrow.value = window.innerWidth < NARROW_WIDTH && !narrowDismissed.value
+}
+function dismissNarrow() {
+  narrowDismissed.value = true
+  narrow.value = false
+}
+onMounted(() => {
+  checkWidth()
+  window.addEventListener('resize', checkWidth)
+})
+onUnmounted(() => window.removeEventListener('resize', checkWidth))
 
 const route = useRoute()
 const router = useRouter()
@@ -207,6 +230,17 @@ watch(
 </script>
 
 <style scoped>
+.narrow-tip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  font-size: 12.5px;
+  color: #7a5c00;
+  background: #fff8e1;
+  border-bottom: 1px solid #f0e2b6;
+}
+
 .app-shell {
   height: 100%;
 }
