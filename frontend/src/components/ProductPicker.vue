@@ -28,7 +28,14 @@
 
     <div class="picker-meta">
       共 <b>{{ total }}</b> 个商品<template v-if="keyword || category">（已筛选）</template>
-      <span class="picker-tip">· 滚动到底部自动加载更多</span>
+      <span class="picker-tip">· 鼠标移入暂停，移出继续</span>
+      <el-switch
+        v-model="autoScroll"
+        size="small"
+        active-text="自动滚动"
+        class="picker-switch"
+        @change="onToggleAuto"
+      />
     </div>
 
     <!-- 首次加载骨架屏 -->
@@ -43,8 +50,17 @@
       :image-size="80"
     />
 
-    <!-- 列表 + 滚动加载 -->
-    <div v-else ref="scroller" class="picker-list" @scroll="onScroll">
+    <!-- 列表：自动滚动跑马灯 -->
+    <div
+      v-else
+      ref="scroller"
+      class="picker-list"
+      @scroll="onScroll"
+      @mouseenter="onEnter"
+      @mouseleave="hovering = false"
+      @wheel.passive="onUserScroll"
+      @touchstart.passive="onUserScroll"
+    >
       <div
         v-for="p in items"
         :key="p.id"
@@ -76,7 +92,7 @@
 </template>
 
 <script setup>
-import { nextTick, ref, watch } from 'vue'
+import { nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { Search, ArrowRight } from '@element-plus/icons-vue'
 import { searchProducts, getProductCategories } from '@/api'
 
@@ -98,6 +114,112 @@ const loading = ref(false)
 const loadingMore = ref(false)
 const scroller = ref(null)
 let timer = null
+
+/* ── 自动滚动（跑马灯）────────────────────────────────────────────────
+ * 为什么用 rAF 自己推进 scrollTop，而不是 CSS 动画：
+ *   1. CSS 动画动的是 transform，用户一拖动、或者列表分页追加内容，位置就对不上；
+ *   2. 滚到底要"无缝接下一页"，只有拿到真实 scrollTop 才好判断。
+ * 不要用 setInterval 递增：帧率不稳会一顿一顿，rAF 跟随刷新率才顺。
+ */
+const autoScroll = ref(true)
+const hovering = ref(false)
+const userPausedUntil = ref(0)     // 用户手动滚动后暂停一会儿，别跟他抢
+// 打开弹窗时鼠标往往正好压在列表上 → mouseenter 立刻触发暂停，
+// 用户看到静止列表会以为"自动滚动坏了"。所以刚打开的 1.2 秒内忽略悬停暂停。
+const graceUntil = ref(0)
+const HOVER_GRACE_MS = 1200
+const SPEED_PX_PER_SEC = 26        // 每秒滚 26px：比阅读速度略慢，演示时不晕
+const LOOP_PAUSE_MS = 900          // 到底后停一下再回到顶部，避免"闪回"
+let rafId = 0
+let lastTs = 0
+let loopWaiting = false
+
+function reduceMotion() {
+  try {
+    return window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  } catch {
+    return false
+  }
+}
+
+function stopAuto() {
+  if (rafId) cancelAnimationFrame(rafId)
+  rafId = 0
+  lastTs = 0
+}
+
+function tick(ts) {
+  const el = scroller.value
+  if (!el || !autoScroll.value || hovering.value || Date.now() < userPausedUntil.value) {
+    lastTs = ts
+    rafId = requestAnimationFrame(tick)
+    return
+  }
+  const dt = lastTs ? (ts - lastTs) / 1000 : 0
+  lastTs = ts
+
+  const maxTop = el.scrollHeight - el.clientHeight
+  if (maxTop <= 0) {
+    rafId = requestAnimationFrame(tick)
+    return
+  }
+
+  const atBottom = el.scrollTop >= maxTop - 1
+  if (atBottom) {
+    if (loopWaiting) {
+      rafId = requestAnimationFrame(tick)
+      return
+    }
+    loopWaiting = true
+    // 还有下一页就先加载，接上继续滚；否则回到顶部形成循环
+    const goOn = hasMore.value && !loadingMore.value
+    if (goOn) {
+      page.value += 1
+      fetchPage(true).finally(() => {
+        loopWaiting = false
+      })
+    } else {
+      setTimeout(() => {
+        if (scroller.value) scroller.value.scrollTop = 0
+        loopWaiting = false
+      }, LOOP_PAUSE_MS)
+    }
+    rafId = requestAnimationFrame(tick)
+    return
+  }
+
+  el.scrollTop = Math.min(maxTop, el.scrollTop + (SPEED_PX_PER_SEC * dt))
+  rafId = requestAnimationFrame(tick)
+}
+
+function startAuto() {
+  stopAuto()
+  if (!autoScroll.value || reduceMotion()) return
+  lastTs = 0
+  loopWaiting = false
+  rafId = requestAnimationFrame(tick)
+}
+
+function onToggleAuto(v) {
+  if (v) startAuto()
+  else stopAuto()
+}
+
+/** 用户自己滚了：暂停 3 秒，不要跟用户抢滚动条 */
+function onUserScroll() {
+  userPausedUntil.value = Date.now() + 3000
+}
+
+/** 悬停暂停（宽限期内忽略，避免"一打开就停住"） */
+function onEnter() {
+  if (Date.now() < graceUntil.value) return
+  hovering.value = true
+}
+
+/** 回车/点选后主动暂停，避免"想点却一直在动" */
+function pauseForPick() {
+  userPausedUntil.value = Date.now() + 1500
+}
 
 async function loadCategories() {
   try {
@@ -137,7 +259,6 @@ function reload() {
 }
 
 function onKeywordInput() {
-  // 300ms 防抖：每敲一个字就发请求会打出无意义的搜索
   clearTimeout(timer)
   timer = setTimeout(reload, 300)
 }
@@ -145,7 +266,7 @@ function onKeywordInput() {
 function onScroll() {
   const el = scroller.value
   if (!el || loadingMore.value || !hasMore.value) return
-  // 距底部 120px 时预加载，避免用户看到空白
+  // 手动滚动时也做预加载；距底 120px 拉下一页
   if (el.scrollTop + el.clientHeight >= el.scrollHeight - 120) {
     page.value += 1
     fetchPage(true)
@@ -153,24 +274,35 @@ function onScroll() {
 }
 
 function choose(p) {
+  pauseForPick()
   emit('select', p)
   emit('update:modelValue', false)
 }
 
-// 每次打开都重置到第一页（避免上次的筛选状态让人困惑）
+// 每次打开重置：清筛选、回到第一页、重新开始自动滚动
 watch(
   () => props.modelValue,
   async (open) => {
-    if (!open) return
+    if (!open) {
+      stopAuto()
+      return
+    }
     keyword.value = ''
     category.value = ''
     page.value = 1
+    autoScroll.value = !reduceMotion()
+    hovering.value = false
+    graceUntil.value = Date.now() + HOVER_GRACE_MS
     await nextTick()
     reload()
     if (categories.value.length === 0) loadCategories()
+    // 等列表渲染出来再起动画，否则 scrollHeight 是 0
+    setTimeout(startAuto, 400)
   },
   { immediate: true },
 )
+
+onBeforeUnmount(stopAuto)
 </script>
 
 <style scoped>
@@ -180,19 +312,26 @@ watch(
   margin-bottom: 10px;
 }
 .picker-meta {
+  display: flex;
+  align-items: center;
   font-size: 12.5px;
   color: var(--el-text-color-secondary);
   margin-bottom: 8px;
 }
 .picker-tip {
-  margin-left: 10px;
-  opacity: 0.7;
+  margin-left: 6px;
+  opacity: 0.75;
+}
+.picker-switch {
+  margin-left: auto;
 }
 .picker-list {
   max-height: 420px;
   overflow-y: auto;
   border: 1px solid var(--el-border-color-lighter);
   border-radius: 8px;
+  /* 自动滚动时不显示滚动条抖动；hidden 会让部分浏览器无法滚，故保留 auto */
+  scroll-behavior: auto;
 }
 .picker-item {
   display: flex;
@@ -254,7 +393,6 @@ watch(
   padding: 16px 4px;
 }
 
-/* 窄屏：工具栏换行，弹窗宽度自适应 */
 @media (max-width: 768px) {
   .picker-toolbar {
     flex-direction: column;
